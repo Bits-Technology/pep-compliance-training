@@ -8,9 +8,29 @@ get-up and yaw commands that are actually tracked. Task
 on each `ENABLE_*` toggle hold the design and lesson arc), BC machinery in
 `src/mjlab_microduck/tasks/distill.py`.
 
-**Current policy: wandb `pollen-robotics/mjlab_microduck/0045i2si` @ `model_2749.pt`** —
-`velstand.onnx` in Hub `pollen-robotics/microduck-policies`, tag **v8** (2026-10-12), validated
-on the real robot (get-up, turning, walking). Previous: v7 = `j4i6yoq2` @ 1250.
+**Current policy: wandb `pollen-robotics/mjlab_microduck/j4i6yoq2` @ `model_1250.pt`** —
+`velstand.onnx` in Hub `pollen-robotics/microduck-policies`, tag **v9** (2026-11), which is
+**the v7 file re-published unchanged**. v8 (`0045i2si` @ 2749, 2026-10-12) turned out worse than
+v7 on the robot and was rolled back; v9 exists only so the robot-side policy updater sees a newer
+version instead of a downgrade.
+
+**Newest policy (2026-11-10): v7 + yaw remap = wandb `pollen-robotics/mjlab_microduck/n3fg9pgq` @
+`model_2000.pt`** (Hub `apirrone/velstand_v7_yaw_remap`, not yet in the official set). On the robot
+it behaves like v7 and turns better. See "Stage v7 + yaw remap" below.
+
+**Newest policy, metal gears (2026-11-10): v7 + yaw remap fine-tuned on the metal-gear servo
+model = wandb `pollen-robotics/mjlab_microduck/j3tf601c` @ `model_2999.pt`** (Hub
+`apirrone/velstand_metalgears_2999`, private, not yet in the official set). For the robot with
+metal-gear XL330 on the hip pitches, knees and neck pitch; works nicely on it. See "Stage metal
+gears" below. On branch `xl330-metal-gears` every training uses that servo model (README,
+"Actuator model").
+
+**This checkout trains the v7 + yaw remap recipe**: `ENABLE_ANCHOR_YAW_REMAP` ON, the two v8 get-up
+pieces (`ENABLE_JOINT_MASKED_TEACHER`, `ENABLE_WIDE_SPAWNS`) OFF. With all three off, every env cfg
+(flat / rough, train / play) is identical to commit `454ddb91` (itself checked identical to
+`53fb7d1`, the commit that trained v7) by full cfg dump; the runner cfg differs only by no-op
+bc_cfg defaults and the teachers being loaded from their Hub training bundles (same checkpoints).
+Turn all three on to reproduce v8.
 
 ## Lineage
 
@@ -28,9 +48,114 @@ every curriculum stays at its final stage — the policy is fine-tuned, not re-t
 | stand teacher | `69u48n8l` @ 9750 | standup env | `alpha_stand.onnx` — the get-up BC expert (and, from v7, the body-tilt teacher) |
 | velstand v1 | `6op8a8u8` @ 5999 | `d3edc1f` (tag `velstand-best-6op8a8u8`) | protective fall + get-up via expert BC + walk anchor, flat |
 | v5/v6 prod | `fhathosb` @ 3750 | `e40fbda`, branch `protective_fall` | same recipe on Rough + Backlash, rough-terrain spawn fix |
-| v7 prod | `j4i6yoq2` @ 1250 | `53fb7d1`, branch `improve_velstand2` | standing body control (below) |
+| **v7 prod = v9** | **`j4i6yoq2` @ 1250** | `53fb7d1`, branch `improve_velstand2` | standing body control (below) |
 | v8 get-up | `qz5g3bwi` @ 1750 | `333ef7b`, branch `improve_standup_velstand` | joint-masked stand teacher + wide get-up spawns (below); robot-tested, not published |
-| **v8 prod** | **`0045i2si` @ 2749** | **`3750776`, branch `improve_standup_velstand`** | walk anchor fed a calibrated yaw remap + fine yaw reward (below) |
+| v8 (rolled back) | `0045i2si` @ 2749 | `3750776`, branch `improve_standup_velstand` | walk anchor fed a calibrated yaw remap + fine yaw reward (below); Hub v8, replaced by v9 = v7 |
+| **v7 + yaw remap** | **`n3fg9pgq` @ 2000** | branch `velstand_v7_yaw_remap` | v8b's anchor yaw remap only, plain resume from v7 (below) |
+| **metal gears** | **`j3tf601c` @ 2999** | branch `xl330-metal-gears` @ `0cbe40ae` | v7 + yaw remap fine-tuned on the metal-gear servo model (1 A current limit), plain resume (below) |
+
+## Stage metal gears — `j3tf601c` (2026-11-10)
+
+| | |
+|---|---|
+| host | HF Jobs, `rtx-pro-6000`, namespace `pollen-robotics` (job `6af2e0939737d9a9e08fa0ab`, checkpoints in `pollen-robotics/velstand-v7-yawremap-metalgears`) |
+| start | `n3fg9pgq` @ `model_2000.pt`, **plain resume** (curricula stay final) |
+| code | branch `xl330-metal-gears` @ `0cbe40ae` (BAM `xl330m288t-mg-rl`) |
+| checkpoint used | **`model_2999.pt`** (the last one) — robot-tested 2026-11-10: works nicely |
+
+```bash
+uv run train Mjlab-VelStand-Rough-Backlash-MicroDuck --env.scene.num-envs 4096 --agent.resume True \
+  --wandb-run-path pollen-robotics/mjlab_microduck/n3fg9pgq --wandb-checkpoint-name model_2000.pt \
+  --agent.max_iterations 1000 \
+  --hf-jobs --namespace pollen-robotics --flavor rtx-pro-6000 --run-name velstand-v7-yawremap-metalgears
+```
+
+### Why
+
+The robot now has metal-gear XL330-M288-T on left/right hip_pitch, left/right knee and
+neck_pitch, running ROBOTIS's V4 firmware, which enforces the 1 A Current Limit in position
+control (the factory firmware only does in current-based modes). Plastic-gear policies ran on it
+but fell a little more, worst in push recovery. The stress-test logs show why the limit matters:
+without it those joints peak at 1.6–2.5 A (p95) when walking, and 15–30 % of 10 s windows have a
+joint above 950 mA.
+
+### What changed (actuator only — rewards, curricula, DR, obs untouched)
+
+| piece | what |
+|---|---|
+| BAM `xl330m288t-MG` m6 | identified on a pendulum bench with the robot's servo config (V4 firmware, I = D = 0, `pwm_slope` 255, `current_limit` 1000 mA), 90 logs, 3 masses, kp 50–400; supply-side current limit at 1 A. Held-out MAE 14.3 mrad; on large steps 16–20 mrad vs 28–36 without the limiter. Friction is the main difference with plastic gears (load-dependent Stribeck term ≈ 0.23 vs ≈ 0); kt, R, armature are within ~10 % of the plastic-gear model used here |
+| per-joint servo models | `per_joint_motors=((METAL_GEAR_JOINTS_EXPR, "xl330m288t-MG"),)`, one BAM actuator group with `(J,)` parameters (`bam_servos.py`); plastic-gear joints unchanged, with no current limit |
+
+### Sim eval (`scripts/velstand_bench.py`, flat + backlash, 64 envs per case, all on the metal-gear model)
+
+| | 2500 | 2750 | **2999** | `n3fg9pgq@2000` |
+|---|---|---|---|---|
+| push 0.8 / 1.0 / 1.2 m/s: fell % | 47 / 77 / 97 | 55 / 73 / 89 | 53 / 77 / 98 | 50 / 69 / 91 |
+| … recovered, % of falls | 90 / 86 / 95 | 94 / 91 / 86 | **97 / 96 / 97** | 97 / 95 / 84 |
+| rise HOME fd / fu / side | 100 / 98 / 100 | 100 / 92 / 98 | **100 / 100 / 100** | 100 / 98 / 100 |
+| rise rj fd / fu / side | 100 / 95 / 92 | 98 / 83 / 92 | 97 / 92 / 89 | 98 / 84 / 91 |
+| in place ±0.6 / ±1.0 rad/s | +0.57 / −0.56 · +0.99 / −0.95 | +0.52 / −0.54 · +1.04 / −0.87 | +0.58 / −0.53 · +0.90 / −0.88 | +0.43 / −0.58 · +0.97 / −0.99 |
+| vx 0.2 / 0.4 → achieved | 0.08 / 0.18 | 0.08 / 0.17 | 0.09 / 0.19 | 0.09 / 0.19 |
+| straight-walk drift | ≤ 0.04 | ≤ 0.11 | ≤ 0.06 | ≤ 0.02 |
+| body roll ±10° falls | 1.6 / 3.1 % | 0 / 0 | 0 / 4.7 % | 0 / 0 |
+
+±~6 points is noise at 64 envs. `n3fg9pgq@2000` on the metal-gear model (32 envs/case, before
+fine-tuning) was already close: walk/yaw/body unchanged, push within noise.
+
+### Checkpoint choice
+
+2999: best push recovery at every magnitude and best get-up from HOME, in-place ±0.6 symmetric.
+Weak points: in-place ±1.0 at 0.90 / −0.88, straight-walk drift up to 0.06 rad/s, 4.7 % falls
+on body roll −10°. 2750 has the weakest get-up (rj face-up 83 %, 16 % never rose) and the most
+drift. 2500 gets up best from random joints and turns evenly, but recovers less from pushes.
+
+### Rehearsal note
+
+The CPU rehearsal (`infer_policy.py`) had no command delay and froze velstand (0.00 m/s at a
+0.2 m/s command, also on develop); it now applies training's 3–6 physics-step delay. Even so,
+2500 did not start walking at a plain 0.2 m/s from standstill there (it does at 0.3, and in warp)
+— check low-speed starts on the robot when comparing checkpoints.
+
+## Stage v7 + yaw remap — `n3fg9pgq` (2026-11-10)
+
+| | |
+|---|---|
+| host | HF Jobs, `rtx-pro-6000` |
+| start | `j4i6yoq2` @ `model_1250.pt`, **plain resume** (curricula stay final) |
+| checkpoint used | **`model_2000.pt`** (run ended at 2249) — robot-tested 2026-11-10: like v7, turns better |
+
+```bash
+uv run train Mjlab-VelStand-Rough-Backlash-MicroDuck --env.scene.num-envs 4096 --agent.resume True \
+  --wandb-run-path pollen-robotics/mjlab_microduck/j4i6yoq2 --wandb-checkpoint-name model_1250.pt \
+  --agent.max_iterations 1000
+```
+
+### Why
+
+v8 turned much better than v7 on the robot but was rolled back for another reason, so the
+v8 get-up changes (v8a) are the suspects and the yaw remap (v8b) is not. This stage applies only
+`ENABLE_ANCHOR_YAW_REMAP` (anchor yaw remap + `track_yaw_fine` + turn-in-place bucket ≥ 0.2 rad/s)
+on top of v7.
+
+A re-run of the v7 stage (warm start from `fhathosb@3750`, run `cg9ssbo9`, 4000 iterations)
+showed that **training longer does not fix yaw**: in-place 1.0 rad/s stays ≤ v7's ≈ 0.45 at
+every checkpoint up to 3000, 0.6 stays ≈ 0, and the left/right bias and straight-walk drift
+wander from checkpoint to checkpoint. It is capped by the walk anchor, not by training time.
+
+### Sim eval (`scripts/velstand_bench.py`, flat + backlash, 64 envs per case, 128 for push)
+
+| | v7 `j4i6@1250` | Hub v8 `0045i2si@2749` | **`n3fg9pgq@2000`** | `n3fg9pgq@2249` |
+|---|---|---|---|---|
+| in place ±1.0 / ±0.6 rad/s | +0.48 / −0.41 · ≈ ±0.08 | +0.96 / −0.89 · ±0.56 | **+0.88 / −0.94 · +0.35 / −0.54** | +0.87 / −1.01 · +0.42 / −0.58 |
+| vx 0.2, ±0.6 / ±1.0 | +0.33 / −0.20 · +0.53 / −0.41 | ≈ ±0.56 · ≈ ±0.9 | **±0.55 · +0.91 / −0.95** | ±0.55 · +0.91 / −1.01 |
+| straight-walk drift | ≤ 0.05 | ≤ 0.06 | ≤ 0.01 | ≤ 0.02 |
+| rise HOME fd / fu / side | 100 / 98 / 100 | 100 / 86 / 92 | 100 / 95 / 100 | 100 / 95 / 100 |
+| rise rj fd / fu / side | 100 / 88 / 91 | 98 / 95 / 94 | 98 / 88 / 95 | 97 / 78 / 83 |
+| push 0.8 / 1.0 / 1.2 m/s, up at end | 98 / 95 / 98 | 100 / 97 / 97 (64 envs) | 96 / 94 / 91 | — |
+
+Checkpoint choice: get-up reliability swings between checkpoints of this run (1750: HOME face-up
+80 %, 2249: rj face-up 78 %); 2000 is the one at v7's level on every family. Slow in-place
+turning (0.3 rad/s) is still ≈ 0, and +0.6 in place is weaker to the left.
 
 ## Stage v7 — `j4i6yoq2` (standing body control)
 
@@ -210,7 +335,7 @@ probe and the walk bench before picking.
 
 ```bash
 uv run scripts/export.py Mjlab-VelStand-Rough-Backlash-MicroDuck \
-  --wandb-run-path pollen-robotics/mjlab_microduck/0045i2si --checkpoint 2749
+  --wandb-run-path pollen-robotics/mjlab_microduck/j4i6yoq2 --checkpoint 1250
 uv run python claude_experiments/velstand_yaw_probe.py output.onnx --backlash
 uv run python claude_experiments/velstand_rise_battery.py output.onnx --backlash
 ```
