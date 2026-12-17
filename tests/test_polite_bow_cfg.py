@@ -38,10 +38,10 @@ def test_forward_pitch_is_nose_down_positive_and_roll_is_separate():
     assert mdp._trunk_forward_pitch(upright).item() == 0.0
 
 
-def test_the_bow_is_between_polite_and_apologetic():
-    assert 35.0 <= BOW_PITCH_DEG <= 40.0
+def test_the_bow_is_deeper_than_an_apology_and_short_of_a_faceplant():
+    assert 45.0 <= BOW_PITCH_DEG <= 55.0
     assert math.isclose(BOW_PITCH, math.radians(BOW_PITCH_DEG))
-    # About 30°/s: a deliberate bow, not a nod.
+    # About 40°/s: a deliberate bow, not a nod.
     assert 1.0 <= BOW_RAMP_S <= 1.5
 
 

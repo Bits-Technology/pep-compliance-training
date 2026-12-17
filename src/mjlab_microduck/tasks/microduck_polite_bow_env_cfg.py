@@ -18,7 +18,7 @@ between them.
 Why a trained bow at all: the daemon already bows by running the ground pick partway back,
 which is a 30° fold through a crouch, because that is what the pick does; and the gait's own
 body-pose command tops out near 12°. This one folds from the hips at standing height, to
-BOW_PITCH_DEG (between a polite 30° and an apologetic 45°), and takes its head with it.
+BOW_PITCH_DEG (50°, past an apologetic 45°), and takes its head with it.
 
 Reward design — each term and what it is for:
   bow_pitch_track   — THE task: the trunk's forward pitch (from the root quaternion) tracks
@@ -62,7 +62,8 @@ are zero-padded, as the runtime zeroes them for every skill; the mouth command i
 one (`add_mouth_command`), and on the robot the daemon drives the beak.
 
 BOW_PITCH_DEG can be overridden for one run with the environment variable PEP_BOW_PITCH_DEG
-(e.g. 30), to try a shallower bow without editing this file.
+(e.g. 37.5), to try another depth without editing this file. With these rewards 37.5° and 50°
+train to a standing bow; 60° does not (it settles near 17°).
 """
 
 import math
@@ -102,8 +103,8 @@ VELOCITY_PUSH_RANGE                 = (-0.15, 0.15)
 IMU_ORIENTATION_RANDOMIZATION_ANGLE = 6.0
 
 # ── Task constants ────────────────────────────────────────────────────────────
-# The bow: between a polite 30° and an apologetic 45°.
-BOW_PITCH_DEG = float(os.environ.get("PEP_BOW_PITCH_DEG", "37.5"))
+# The bow: 50°, a little past an apologetic 45°. The deepest that trained (see the docstring).
+BOW_PITCH_DEG = float(os.environ.get("PEP_BOW_PITCH_DEG", "50"))
 BOW_PITCH = math.radians(BOW_PITCH_DEG)
 
 # Long enough for several flips: a fold, a held bow, a rise, and standing rest.
@@ -112,8 +113,8 @@ EPISODE_LENGTH_S = 8.0
 BOW_DWELL_S = (2.0, 4.0)
 # Probability a resample asks for the bow (vs standing).
 BOW_PROB = 0.5
-# Seconds for the slewed target to travel the whole way — the bow's own pace. 37.5° over
-# 1.2 s is about 30°/s, a deliberate bow rather than a nod.
+# Seconds for the slewed target to travel the whole way — the bow's own pace. 50° over
+# 1.2 s is about 40°/s, a deliberate bow rather than a nod.
 BOW_RAMP_S = 1.2
 
 # Trunk standing height (measured natural equilibrium at HOME — see standup env).
