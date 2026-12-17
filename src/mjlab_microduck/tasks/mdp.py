@@ -8084,3 +8084,76 @@ def bow_stillness(
 
     v = torch.nan_to_num(asset.data.root_link_lin_vel_w, nan=0.0).norm(dim=-1)
     return torch.exp(-((v / vel_std) ** 2)) * pitch_gate * ramp_done * gate
+
+
+# ── bow-v4: stand on the feet, and only on the feet ──────────────────────────
+#
+# bow-v3 reached its angle by leaning back on its heels and resting its head on the floor: a
+# tripod, which scores perfectly on trunk pitch and trunk height. Nothing in v3 said where the
+# weight had to be or that the head may not touch. The four terms below say it.
+
+
+def _whole_body_com_w(asset: Entity) -> torch.Tensor:
+    """World position of the whole robot's centre of mass, (B, 3): MuJoCo's subtree CoM of the
+    root body. (``root_com_pos_w`` is the trunk body's own CoM, which a 38%-of-mass head swung
+    forward leaves far behind.)"""
+    return asset.data.data.subtree_com[:, asset.data.indexing.root_body_id]
+
+
+def _com_offset_from_feet(asset: Entity, feet_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Horizontal vector from the midpoint of the two foot sites to the whole-body CoM, in the
+    robot's heading frame, (B, 2): ``[forward, left]``. Heading is the trunk's yaw only, so a
+    trunk pitched into a bow does not foreshorten it."""
+    from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
+
+    feet_xy = asset.data.site_pos_w[:, feet_cfg.site_ids, :2].mean(dim=1)
+    off_w = torch.zeros(feet_xy.shape[0], 3, device=feet_xy.device)
+    off_w[:, :2] = torch.nan_to_num(_whole_body_com_w(asset)[:, :2] - feet_xy, nan=0.0)
+    return quat_apply_inverse(yaw_quat(asset.data.root_link_quat_w), off_w)[:, :2]
+
+
+def com_over_feet(
+    env: ManagerBasedRlEnv,
+    std: float = 0.02,
+    forward_offset: float = 0.0,
+    asset_cfg: SceneEntityCfg = _ROLLER_FEET_SITE_CFG,
+) -> torch.Tensor:
+    """Gaussian on how far the whole-body CoM is, horizontally, from where it sits when the
+    robot simply stands: ``forward_offset`` metres ahead of the point midway between the foot
+    sites (the sites are not at the middle of the soles). Always on: standing, folding and
+    bowed. A bow from the hips sends the hips back as the chest goes forward so that this stays
+    near zero; a duck on its heels has the CoM behind that point, and one propped on its head
+    has it in front."""
+    asset: Entity = env.scene[asset_cfg.name]
+    off = _com_offset_from_feet(asset, asset_cfg)
+    d2 = (off[:, 0] - forward_offset) ** 2 + off[:, 1] ** 2
+    return torch.exp(-d2 / (std ** 2))
+
+
+def sensor_in_contact(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
+    """1.0 where the sensor reports any contact, else 0.0 — a cost (negative weight) as a
+    reward, and truthy as a termination."""
+    hit = _sensor_any_contact(env, sensor_name)
+    if hit is None:
+        return torch.zeros(env.num_envs, device=env.device)
+    return hit.float()
+
+
+def sensor_contact_terminate(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
+    """Termination form of ``sensor_in_contact``: a bow that touches the floor with its head
+    is a failed bow, as one that tips over is."""
+    return sensor_in_contact(env, sensor_name) > 0.5
+
+
+def site_clearance_penalty(
+    env: ManagerBasedRlEnv,
+    min_height: float = 0.03,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", site_names=["mouth_tip"]),
+) -> torch.Tensor:
+    """Self-negating (≤ 0 → POSITIVE weight): how far the site is below ``min_height`` above
+    the ground, as a fraction of it. Zero with clearance, −1 on the floor. The gradient the
+    contact termination does not have: the beak is steered up before it lands."""
+    asset: Entity = env.scene[asset_cfg.name]
+    z = asset.data.site_pos_w[:, asset_cfg.site_ids[0], 2] - env.scene.terrain.env_origins[:, 2]
+    z = torch.nan_to_num(z, nan=0.0)
+    return -torch.clamp((min_height - z) / min_height, 0.0, 1.0)

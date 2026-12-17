@@ -43,19 +43,33 @@ Reward design — each term and what it is for:
                       affordable, but the robot comes back to where it started.
   bow_stillness     — rest quietly AT the commanded pitch once the ramp is done, standing or
                       bowed: a held bow is a still bow, not a wobble.
+  com_over_feet     — the weight stays over the feet (whole-body CoM against the midpoint of
+                      the two feet), standing and bowed. bow-v3 leaned back on its heels.
+  feet_flat         — both soles stay flat on the floor: no rocking onto heels or toes.
+  head_clearance,   — the head is not a third leg: the beak tip keeps clear of the floor (a
+  head_ground         gradient), and a head that touches costs, and ends the episode. bow-v3
+                      rested its head on the ground at the bottom.
   regularisers      — action rate (ramped by curriculum), body angular velocity, angular
                       momentum, self-collision: velocity parity, so what transfers to the robot
                       keeps transferring.
 
 The base velocity recipe's `upright` term is removed: it would fight the fold.
 
-DR / noise / observations: copied from the kick env (which copies velocity), so the 61D obs
-layout and the sim2real recipe are the ones every other policy on the robot was trained with.
-The head and body command slots are zero-padded, as the runtime zeroes them for every skill.
+DR / noise / observations: copied from the kick env (which copies velocity), so the obs
+layout and the sim2real recipe are the ones every other policy on the robot was trained with:
+65-D since the mouth joined the robot (layout.py), 15 actions. The head and body command slots
+are zero-padded, as the runtime zeroes them for every skill; the mouth command is the shared
+one (`add_mouth_command`), and on the robot the daemon drives the beak.
+
+BOW_PITCH_DEG can be overridden for one run with the environment variable PEP_BOW_PITCH_DEG
+(e.g. 30), to try a shallower bow without editing this file.
 """
 
 import math
+import os
 from copy import deepcopy
+
+from mjlab_microduck import layout as _layout
 
 # Symmetry — off, as for every 61D env (see the velocity env's note).
 ENABLE_SYMMETRY = False
@@ -89,7 +103,7 @@ IMU_ORIENTATION_RANDOMIZATION_ANGLE = 6.0
 
 # ── Task constants ────────────────────────────────────────────────────────────
 # The bow: between a polite 30° and an apologetic 45°.
-BOW_PITCH_DEG = 37.5
+BOW_PITCH_DEG = float(os.environ.get("PEP_BOW_PITCH_DEG", "37.5"))
 BOW_PITCH = math.radians(BOW_PITCH_DEG)
 
 # Long enough for several flips: a fold, a held bow, a rise, and standing rest.
@@ -115,11 +129,19 @@ BOW_GATE_HIGH = 0.105
 # the neck a little forward, the head pitched well down — head_pitch positive is down, and
 # +1.0 from home is "looking at the floor 20 cm ahead" per the robot's gaze solver. With the
 # trunk itself 37° forward, +0.6 on the head puts the gaze at the floor near the feet.
-_NECK_PITCH, _HEAD_PITCH = 5, 6
-BOW_HEAD_OVERRIDES = {_NECK_PITCH: 0.15, _HEAD_PITCH: 0.95}
+# Written by joint NAME: raw indices shifted the right leg when the mouth joined the layout.
+BOW_HEAD_OVERRIDES = _layout.by_name({"neck_pitch": 0.15, "head_pitch": 0.95})
 
-_LEG_JOINTS  = [0, 1, 2, 3, 4, 9, 10, 11, 12, 13]
-_NECK_JOINTS = [5, 6, 7, 8]
+_LEG_JOINTS  = list(_layout.LEGS)
+_NECK_JOINTS = list(_layout.NECK)
+
+# The beak tip keeps at least this far above the floor (metres); see head_clearance.
+HEAD_CLEARANCE_M = 0.03
+# How tightly the whole-body CoM is held over the midpoint of the feet (metres).
+COM_OVER_FEET_STD = 0.02
+# Where the CoM sits, ahead of the midpoint of the foot sites, when the robot simply stands
+# at HOME (measured 2026-12-17 on the 15-joint model: 12.7 mm). The bow keeps it there.
+COM_FORWARD_OFFSET = 0.013
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
@@ -173,6 +195,16 @@ def make_microduck_polite_bow_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
         num_slots=1,
     )
 
+    # The head and neck against the floor (the neck subtree, as the ground pick senses it).
+    head_ground_cfg = ContactSensorCfg(
+        name="head_ground_contact",
+        primary=ContactMatch(mode="subtree", pattern="cable_guide", entity="robot"),
+        secondary=ContactMatch(mode="body", pattern="terrain"),
+        fields=("found", "force"),
+        reduce="netforce",
+        num_slots=1,
+    )
+
     foot_frictions_geom_names = ("left_foot_collision", "right_foot_collision")
 
     # ── Base config ───────────────────────────────────────────────────────────
@@ -182,7 +214,7 @@ def make_microduck_polite_bow_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
     # trunk near the legs, and the walk model's foot-only collisions would let them pass
     # through each other.
     cfg.scene.entities = {"robot": MICRODUCK_STANDUP_ROBOT_CFG}
-    cfg.scene.sensors = (feet_ground_cfg, self_collision_cfg)
+    cfg.scene.sensors = (feet_ground_cfg, self_collision_cfg, head_ground_cfg)
     cfg.viewer.body_name = "trunk_base"
 
     cfg.episode_length_s = EPISODE_LENGTH_S
@@ -228,15 +260,55 @@ def make_microduck_polite_bow_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
         weight=2.0,
         params={"command_name": "twist", "bow_pitch": BOW_PITCH},
     )
+    # reduce="rms" from v4: with "mean", one Gaussian per joint, bow-v3 threw the neck a full
+    # 1.7 rad off its target and still collected three quarters of this term from the other
+    # three joints. As one Gaussian on the mean squared error, a neck that far off earns ~0.
     cfg.rewards["bow_head_pose"] = RewardTermCfg(
         func=microduck_mdp.posture_pose_match,
-        weight=1.5,
+        weight=2.0,
         params={
             "command_name": "twist",
             "sit_overrides": BOW_HEAD_OVERRIDES,
             "joint_indices": _NECK_JOINTS,
             "std": 0.3,
+            "reduce": "rms",
         },
+    )
+    # Its constant-gradient companion (self-negating → POSITIVE weight): the Gaussian is flat
+    # that far out, so this is what walks a swung neck back.
+    cfg.rewards["bow_head_pose_l1"] = RewardTermCfg(
+        func=microduck_mdp.posture_pose_l1,
+        weight=1.0,
+        params={
+            "command_name": "twist",
+            "sit_overrides": BOW_HEAD_OVERRIDES,
+            "joint_indices": _NECK_JOINTS,
+        },
+    )
+    # ── v4: on the feet, and only on the feet ─────────────────────────────────
+    feet_sites = SceneEntityCfg("robot", site_names=("left_foot", "right_foot"))
+    cfg.rewards["com_over_feet"] = RewardTermCfg(
+        func=microduck_mdp.com_over_feet,
+        weight=2.0,
+        params={"std": COM_OVER_FEET_STD, "forward_offset": COM_FORWARD_OFFSET, "asset_cfg": feet_sites},
+    )
+    cfg.rewards["feet_flat"] = RewardTermCfg(
+        func=microduck_mdp.feet_flat_penalty,
+        weight=-2.0,   # a cost (≥ 0)
+        params={"asset_cfg": deepcopy(feet_sites)},
+    )
+    cfg.rewards["head_clearance"] = RewardTermCfg(
+        func=microduck_mdp.site_clearance_penalty,
+        weight=3.0,    # self-negating
+        params={
+            "min_height": HEAD_CLEARANCE_M,
+            "asset_cfg": SceneEntityCfg("robot", site_names=["mouth_tip"]),
+        },
+    )
+    cfg.rewards["head_ground"] = RewardTermCfg(
+        func=microduck_mdp.sensor_in_contact,
+        weight=-5.0,   # a cost (0 or 1)
+        params={"sensor_name": head_ground_cfg.name},
     )
     cfg.rewards["trunk_roll"] = RewardTermCfg(
         func=microduck_mdp.trunk_roll_gaussian,
@@ -366,6 +438,8 @@ def make_microduck_polite_bow_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
         cfg.observations[group].terms["body_command"] = ObservationTermCfg(
             func=microduck_mdp.zero_command_padding, params={"dim": 6},
         )
+    # Mouth command: obs slot LAST in the command block (65-D layout, layout.py) + tracking reward.
+    microduck_mdp.add_mouth_command(cfg)
 
     # ── Command: the bow flag in the twist slot ───────────────────────────────
     # cmd = [bow_flag, 0, 0]; dwell-time resampling flips it mid-episode. The term slews an
@@ -390,9 +464,18 @@ def make_microduck_polite_bow_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
     )
 
     # ── Terminations ──────────────────────────────────────────────────────────
-    # fell_over KEPT at the recipe's 70°: a bow that tips over is a failed episode, and the
-    # limit is nearly twice the bow.
-    assert cfg.terminations["fell_over"].params["limit_angle"] > BOW_PITCH + math.radians(20)
+    # fell_over KEPT at the recipe's 70° for the standard bow: a bow that tips over is a failed
+    # episode, and the limit is nearly twice the bow. A deeper bow (PEP_BOW_PITCH_DEG) takes the
+    # limit with it, 25° past the bow, or the bow itself would count as a fall.
+    fell_over = cfg.terminations["fell_over"].params
+    fell_over["limit_angle"] = max(fell_over["limit_angle"], BOW_PITCH + math.radians(25))
+    assert fell_over["limit_angle"] > BOW_PITCH + math.radians(20)
+    # A head on the floor ends the episode, as tipping over does: the tripod is a failed bow.
+    cfg.terminations["head_on_ground"] = TerminationTermCfg(
+        func=microduck_mdp.sensor_contact_terminate,
+        params={"sensor_name": head_ground_cfg.name},
+        time_out=False,
+    )
     cfg.terminations["nan_state"] = TerminationTermCfg(
         func=microduck_mdp.robot_state_is_nan,
         time_out=False,
