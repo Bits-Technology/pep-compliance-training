@@ -79,6 +79,10 @@ from .microduck_roulade_env_cfg import (
     make_microduck_roulade_env_cfg,
     MicroduckRouladeRlCfg,
 )
+from .microduck_skate_stand_env_cfg import (
+    make_microduck_skate_stand_env_cfg,
+    MicroduckSkateStandRlCfg,
+)
 from .microduck_polite_bow_env_cfg import (
     make_microduck_polite_bow_env_cfg,
     MicroduckPoliteBowRlCfg,
@@ -303,5 +307,15 @@ register_mjlab_task(
     env_cfg=make_microduck_polite_bow_env_cfg(),
     play_env_cfg=make_microduck_polite_bow_env_cfg(play=True),
     rl_cfg=MicroduckPoliteBowRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# SkateStand — stay standing on a free-rolling skateboard that is shoved about (step one of
+# skating). The PoliteBow task with the flag held at zero, moved onto the deck.
+register_mjlab_task(
+    task_id="Mjlab-SkateStand-Flat-MicroDuck",
+    env_cfg=make_microduck_skate_stand_env_cfg(),
+    play_env_cfg=make_microduck_skate_stand_env_cfg(play=True),
+    rl_cfg=MicroduckSkateStandRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )

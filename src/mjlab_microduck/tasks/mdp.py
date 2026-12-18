@@ -8157,3 +8157,136 @@ def site_clearance_penalty(
     z = asset.data.site_pos_w[:, asset_cfg.site_ids[0], 2] - env.scene.terrain.env_origins[:, 2]
     z = torch.nan_to_num(z, nan=0.0)
     return -torch.clamp((min_height - z) / min_height, 0.0, 1.0)
+
+
+# =============================================================================
+# Skateboard tasks — a free-rolling board under the duck (robot/skateboard.py)
+# =============================================================================
+
+
+def _yaw_of(quat: torch.Tensor) -> torch.Tensor:
+    """Heading (rotation about world z) of ``(B, 4)`` wxyz quaternions."""
+    qw, qx, qy, qz = quat[:, 0], quat[:, 1], quat[:, 2], quat[:, 3]
+    return torch.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+
+def reset_board_under_robot(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    deck_top_z: float,
+    wheel_radius: float,
+    stance_yaw: float = math.pi / 2.0,
+    centre_offset: tuple = (0.0, 0.0),
+    noise_xy: float = 0.0,
+    noise_yaw: float = 0.0,
+    coast_speed_range: tuple = (0.0, 0.0),
+    asset_name: str = "board",
+):
+    """Slide the board under the freshly reset robot, and set both rolling.
+
+    The board's centre goes ``centre_offset`` (robot yaw frame: forward, left) from the robot's
+    root — the middle of the soles — and its roll axis is turned ``stance_yaw`` from the robot's
+    heading (π/2: the duck stands sideways on it). ``noise_xy`` and ``noise_yaw`` (uniform ±)
+    are the placement error the blind policy must tolerate. Robot and board then share one
+    speed along the roll axis, drawn from ``coast_speed_range``, with the wheels turning to
+    match: the episode starts as a ride already under way, not as a shove.
+
+    Reads the robot root from qpos (root_link_pos_w lags until the next forward()), so it must
+    be registered AFTER the robot's own reset events. The robot must be the first entity.
+    """
+    if env_ids is None or len(env_ids) == 0:
+        return
+    env_ids = env_ids.to(env.device)
+    robot: Entity = env.scene["robot"]
+    board: Entity = env.scene[asset_name]
+    n = len(env_ids)
+
+    root = env.sim.data.qpos[env_ids][:, robot.indexing.free_joint_q_adr]
+    yaw = _yaw_of(root[:, 3:7])
+    cos_y, sin_y = torch.cos(yaw), torch.sin(yaw)
+
+    off = torch.tensor(centre_offset, device=env.device, dtype=torch.float).repeat(n, 1)
+    off += (torch.rand(n, 2, device=env.device) * 2.0 - 1.0) * noise_xy
+    board_yaw = yaw + stance_yaw + (torch.rand(n, device=env.device) * 2.0 - 1.0) * noise_yaw
+
+    pose = torch.zeros(n, 7, device=env.device)
+    pose[:, 0] = root[:, 0] + cos_y * off[:, 0] - sin_y * off[:, 1]
+    pose[:, 1] = root[:, 1] + sin_y * off[:, 0] + cos_y * off[:, 1]
+    pose[:, 2] = _env_origin_z(env, env_ids) + deck_top_z
+    pose[:, 3] = torch.cos(board_yaw * 0.5)
+    pose[:, 6] = torch.sin(board_yaw * 0.5)
+    board.write_root_link_pose_to_sim(pose, env_ids)
+
+    lo, hi = coast_speed_range
+    speed = torch.rand(n, device=env.device) * (hi - lo) + lo
+    vel = torch.zeros(n, 6, device=env.device)
+    vel[:, 0] = speed * torch.cos(board_yaw)
+    vel[:, 1] = speed * torch.sin(board_yaw)
+    board.write_root_link_velocity_to_sim(vel, env_ids)
+    board.write_joint_velocity_to_sim(
+        (speed / wheel_radius).unsqueeze(1).repeat(1, board.num_joints), env_ids=env_ids
+    )
+    # The robot rides along, at rest relative to the deck.
+    robot.write_root_link_velocity_to_sim(vel, env_ids)
+
+
+def push_board(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    velocity_range: dict,
+    wheel_radius: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("board"),
+) -> None:
+    """Shove the board under the duck: add a velocity in the BOARD's frame — ``x`` along the
+    roll axis (the wheels are spun up to match, so it rolls rather than skids), ``y`` across it
+    (which the tyres resist; a scrape). Same ``velocity_range`` shape as
+    ``push_by_setting_velocity``, so ``push_curriculum`` drives it."""
+    board: Entity = env.scene[asset_cfg.name]
+    n = len(env_ids)
+    x_lo, x_hi = velocity_range.get("x", (0.0, 0.0))
+    y_lo, y_hi = velocity_range.get("y", (0.0, 0.0))
+    dx = torch.rand(n, device=env.device) * (x_hi - x_lo) + x_lo
+    dy = torch.rand(n, device=env.device) * (y_hi - y_lo) + y_lo
+
+    yaw = _yaw_of(board.data.root_link_quat_w[env_ids])
+    cos_y, sin_y = torch.cos(yaw), torch.sin(yaw)
+    vel_w = board.data.root_link_vel_w[env_ids].clone()
+    vel_w[:, 0] += cos_y * dx - sin_y * dy
+    vel_w[:, 1] += sin_y * dx + cos_y * dy
+    board.write_root_link_velocity_to_sim(vel_w, env_ids=env_ids)
+    joint_vel = board.data.joint_vel[env_ids] + (dx / wheel_radius).unsqueeze(1)
+    board.write_joint_velocity_to_sim(joint_vel, env_ids=env_ids)
+
+
+def _feet_on_board_xy(
+    env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg, board_name: str
+) -> torch.Tensor:
+    """Midpoint of the foot sites in the BOARD's frame, (B, 2): ``[along, across]``."""
+    robot: Entity = env.scene[asset_cfg.name]
+    board: Entity = env.scene[board_name]
+    mid = robot.data.site_pos_w[:, asset_cfg.site_ids, :].mean(dim=1)
+    rel = torch.nan_to_num(mid - board.data.root_link_pos_w, nan=0.0)
+    return quat_apply_inverse(board.data.root_link_quat_w, rel)[:, :2]
+
+
+def feet_centred_on_board(
+    env: ManagerBasedRlEnv,
+    std: float = 0.03,
+    target_xy: tuple = (0.0, 0.0),
+    asset_cfg: SceneEntityCfg = _ROLLER_FEET_SITE_CFG,
+    board_name: str = "board",
+) -> torch.Tensor:
+    """Gaussian on how far the midpoint of the feet has wandered from ``target_xy`` on the deck
+    (board frame). Falling off ends the episode; this is the slope before the edge, so a duck
+    that shuffles towards the end of the board is steered back while it still has deck left."""
+    xy = _feet_on_board_xy(env, asset_cfg, board_name)
+    target = torch.tensor(target_xy, device=env.device, dtype=xy.dtype)
+    return torch.exp(-((xy - target) ** 2).sum(dim=1) / (std ** 2))
+
+
+def board_wheel_vel(
+    env: ManagerBasedRlEnv, asset_name: str = "board"
+) -> torch.Tensor:
+    """The board's wheel speeds (rad/s). CRITIC-ONLY: the robot cannot sense the board."""
+    return torch.nan_to_num(env.scene[asset_name].data.joint_vel, nan=0.0)
+
