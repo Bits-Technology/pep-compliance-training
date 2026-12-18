@@ -4,6 +4,7 @@
     uv run duck-body --ducks 4            # four, sharing one world and one window
     uv run duck-body --port 7801
     uv run duck-body --headless           # no window, for tests and for many ducks
+    uv run duck-body --board              # with a skateboard parked beside the first duck
 
 Then, on the daemon side:
 
@@ -52,6 +53,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from mjlab_microduck.robot import skateboard
 from mjlab_microduck.sim.camera import FPS as CAMERA_FPS
 from mjlab_microduck.sim.camera import Camera, FrameHandler, FrameServer
 from mjlab_microduck.sim.tof import COLS, ROWS, Tof
@@ -109,7 +111,13 @@ def duck_prefix(index: int) -> str:
     return "" if index == 0 else f"d{index}_"
 
 
-def build_world(scene: Path, count: int) -> mujoco.MjModel:
+# The skateboard's names in the world, and where it waits when nobody is on it (metres from the
+# first duck's starting spot: ahead and to its right, clear of the other ducks' row).
+BOARD_PREFIX = "skate_"
+BOARD_PARKING = (0.35, -0.35)
+
+
+def build_world(scene: Path, count: int, board: bool = False) -> mujoco.MjModel:
     """One model holding `count` ducks, so they share a floor and can bump into each other.
 
     The scene already contains one duck; the rest are attached to it under a name prefix, which is
@@ -117,10 +125,13 @@ def build_world(scene: Path, count: int) -> mujoco.MjModel:
     ducks in separate physics can be beside each other on a screen and never touch, and "beside each
     other" is what every social behaviour is about.
     """
-    if count == 1:
+    if count == 1 and not board:
         return mujoco.MjModel.from_xml_path(str(scene))
 
     spec = mujoco.MjSpec.from_file(str(scene))
+    if board:
+        frame = spec.worldbody.add_frame(pos=[BOARD_PARKING[0], BOARD_PARKING[1], 0.0])
+        spec.attach(skateboard.get_skateboard_spec(), prefix=BOARD_PREFIX, frame=frame)
     for index in range(1, count):
         # A fresh child every time: `attach` renames the spec it is given, so reusing one gives the
         # third duck names like `d2_d1_left_hip_yaw` and a compile error about incompatible ids.
@@ -175,12 +186,13 @@ class World:
     must not wait on the solver, for the same reason a real bus read does not wait on a servo.
     """
 
-    def __init__(self, scene: Path, count: int = 1):
-        self.model = build_world(scene, count)
+    def __init__(self, scene: Path, count: int = 1, board: bool = False):
+        self.model = build_world(scene, count, board)
         self.model.opt.timestep = TIMESTEP
         self.data = mujoco.MjData(self.model)
         self.lock = threading.Lock()
         self.bodies: list[Body] = []
+        self.board: Board | None = Board(self) if board else None
 
     def step(self, times: int = 1) -> None:
         """Advance the world, taking the lock once for the whole batch.
@@ -388,6 +400,154 @@ class Body:
         model.actuator_biasprm[self.actuator_slice, 1] = -self._gain * scale
 
 
+class Board:
+    """The skateboard, and the hand that puts a duck on it.
+
+    No duck here can climb onto a board, and no robot will either for a while: somebody lifts it
+    on. `mount` is that somebody — it raises a standing duck by the height of the deck and slides
+    the board in under its feet, sideways, exactly as the SkateStand task places it at reset
+    (`reset_board_under_robot`), so a policy trained there meets the situation it was trained in.
+    `push` is the same hand giving the board a shove along its roll axis, and `park` takes the
+    board away again and sets the duck back on the floor.
+    """
+
+    # Air between the soles and the deck when the duck is set down on it.
+    GAP = 0.001
+
+    def __init__(self, world: World):
+        self.world = world
+        model = world.model
+        free = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, BOARD_PREFIX + "board_free")
+        if free < 0:
+            raise SystemExit("the world has no skateboard in it")
+        self.qpos = int(model.jnt_qposadr[free])
+        self.dof = int(model.jnt_dofadr[free])
+        wheels = [
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, BOARD_PREFIX + name)
+            for name in skateboard.WHEEL_JOINT_NAMES
+        ]
+        self.wheel_dofs = np.array([model.jnt_dofadr[j] for j in wheels])
+        self.parking = world.data.qpos[self.qpos : self.qpos + 7].copy()
+        self.rider: Body | None = None
+        # How far `mount` raised the rider, for `park` to set it down again.
+        self.lift = 0.0
+
+    def _yaw(self) -> float:
+        w, x, y, z = self.world.data.qpos[self.qpos + 3 : self.qpos + 7]
+        return float(np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)))
+
+    def _roll_at(self, speed: float, yaw: float) -> None:
+        """Board (and rider) moving at `speed` along the roll axis, wheels turning to match."""
+        data = self.world.data
+        velocity = [speed * np.cos(yaw), speed * np.sin(yaw)]
+        data.qvel[self.dof : self.dof + 6] = 0.0
+        data.qvel[self.dof : self.dof + 2] = velocity
+        data.qvel[self.wheel_dofs] = speed / skateboard.WHEEL_RADIUS
+        if self.rider is not None:
+            trunk = self.rider.trunk_dof
+            data.qvel[trunk : trunk + 2] = velocity
+
+    def mount(self, body: Body, speed: float = 0.0) -> dict:
+        data = self.world.data
+        with self.world.lock:
+            if self.rider is not None:
+                raise ValueError("there is already a duck on the board; park it first")
+            x, y, z = data.qpos[body.trunk : body.trunk + 3]
+            w, qx, qy, qz = data.qpos[body.trunk + 3 : body.trunk + 7]
+            up = 1.0 - 2.0 * (qx * qx + qy * qy)  # the trunk's z axis against the world's
+            if z < 0.09 or up < 0.9:
+                raise ValueError(
+                    f"the duck is not standing (trunk {z * 1000:.0f} mm up, upright {up:.2f}); "
+                    "a board goes under a standing duck"
+                )
+            yaw = float(np.arctan2(2.0 * (w * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)))
+            cx, cy = skateboard.SOLES_CENTRE
+            board_yaw = yaw + skateboard.STANCE_YAW
+            data.qpos[body.trunk + 2] = z + skateboard.DECK_TOP_Z + self.GAP
+            data.qpos[self.qpos : self.qpos + 7] = [
+                x + np.cos(yaw) * cx - np.sin(yaw) * cy,
+                y + np.sin(yaw) * cx + np.cos(yaw) * cy,
+                skateboard.DECK_TOP_Z,
+                np.cos(board_yaw / 2.0), 0.0, 0.0, np.sin(board_yaw / 2.0),
+            ]
+            self.rider = body
+            self.lift = skateboard.DECK_TOP_Z
+            self._roll_at(speed, board_yaw)
+        return {"mounted": True, "speed": speed}
+
+    def scooter(self, body: Body) -> dict:
+        """Put a standing duck in the scooter stance, as the SkatePush task starts: its left leg
+        folded by the deck's height and the board at rest under that foot, pointing the way the
+        duck faces. The right foot stays on the floor, to push with. The hand bends the leg; a
+        policy that does not hold the fold straightens it again and tips the duck off."""
+        data, model = self.world.data, self.world.model
+        with self.world.lock:
+            if self.rider is not None:
+                raise ValueError("there is already a duck on the board; park it first")
+            x, y, z = data.qpos[body.trunk : body.trunk + 3]
+            w, qx, qy, qz = data.qpos[body.trunk + 3 : body.trunk + 7]
+            up = 1.0 - 2.0 * (qx * qx + qy * qy)
+            if z < 0.09 or up < 0.9:
+                raise ValueError(
+                    f"the duck is not standing (trunk {z * 1000:.0f} mm up, upright {up:.2f}); "
+                    "a board goes under a standing duck"
+                )
+            for name, angle in skateboard.SCOOTER_LEFT_LEG_FOLDED.items():
+                joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, body.prefix + name)
+                data.qpos[model.jnt_qposadr[joint]] = angle
+                data.qvel[model.jnt_dofadr[joint]] = 0.0
+            yaw = float(np.arctan2(2.0 * (w * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)))
+            cx, cy = skateboard.SCOOTER_CENTRE
+            data.qpos[self.qpos : self.qpos + 7] = [
+                x + np.cos(yaw) * cx - np.sin(yaw) * cy,
+                y + np.sin(yaw) * cx + np.cos(yaw) * cy,
+                skateboard.DECK_TOP_Z,
+                np.cos(yaw / 2.0), 0.0, 0.0, np.sin(yaw / 2.0),
+            ]
+            data.qvel[self.dof : self.dof + 6] = 0.0
+            data.qvel[self.wheel_dofs] = 0.0
+            self.rider = body
+            self.lift = 0.0
+        return {"mounted": True, "speed": 0.0}
+
+    def push(self, speed: float) -> dict:
+        """Add `speed` (m/s, signed) along the roll axis, to the board alone: a shove."""
+        data = self.world.data
+        with self.world.lock:
+            yaw = self._yaw()
+            data.qvel[self.dof + 0] += speed * np.cos(yaw)
+            data.qvel[self.dof + 1] += speed * np.sin(yaw)
+            data.qvel[self.wheel_dofs] += speed / skateboard.WHEEL_RADIUS
+        return {"pushed": speed}
+
+    def park(self) -> dict:
+        data = self.world.data
+        with self.world.lock:
+            rider, self.rider = self.rider, None
+            data.qpos[self.qpos : self.qpos + 7] = self.parking
+            data.qvel[self.dof : self.dof + 6] = 0.0
+            data.qvel[self.wheel_dofs] = 0.0
+            if rider is not None:
+                # Set down, not dropped: 31 mm is a long way for a 12 cm robot.
+                data.qpos[rider.trunk + 2] -= self.lift
+                data.qvel[rider.trunk_dof : rider.trunk_dof + 2] = 0.0
+        return {"mounted": False}
+
+    def state(self) -> dict:
+        data = self.world.data
+        with self.world.lock:
+            position = [float(v) for v in data.qpos[self.qpos : self.qpos + 3]]
+            yaw = self._yaw()
+            vx, vy = data.qvel[self.dof : self.dof + 2]
+        return {
+            "mounted": self.rider is not None,
+            "position": position,
+            "yaw": yaw,
+            # Signed, along the roll axis.
+            "speed": float(vx * np.cos(yaw) + vy * np.sin(yaw)),
+        }
+
+
 class Handler(socketserver.StreamRequestHandler):
     """One duck's daemon. One connection at a time, which is the real relationship too."""
 
@@ -428,6 +588,25 @@ class Handler(socketserver.StreamRequestHandler):
             return body.slow_sensors()
         if op == "tof":
             return body.depth()
+        # **Not part of the daemon's protocol**: `robotd` never sends this. It is the hand in the
+        # room — `scripts/duck-sim board …` in the microduck repo — on the same port because
+        # that is the one address a duck in here has.
+        if op == "board":
+            board = body.world.board
+            if board is None:
+                raise ValueError("no skateboard in this world; start the body with --board")
+            action = request.get("action", "state")
+            if action == "mount":
+                return board.mount(body, float(request.get("speed", 0.0)))
+            if action == "scooter":
+                return board.scooter(body)
+            if action == "push":
+                return board.push(float(request.get("speed", 0.0)))
+            if action == "park":
+                return board.park()
+            if action == "state":
+                return board.state()
+            raise ValueError(f"unknown board action {action!r}: mount, scooter, push, park or state")
         raise ValueError(f"unknown op {op!r}")
 
 
@@ -658,6 +837,12 @@ def main() -> None:
         "floor, which is what `robotd`'s seated-boot path is for",
     )
     parser.add_argument(
+        "--board",
+        action="store_true",
+        help="put a skateboard in the world, parked beside the first duck. `{\"op\": \"board\", "
+        "\"action\": \"mount\"}` on a duck's port slides it under that duck's feet",
+    )
+    parser.add_argument(
         "--keyframe",
         default="SIT",
         help="where to start. SIT is a duck folded on the floor, which is stable while it waits and "
@@ -674,7 +859,7 @@ def main() -> None:
     if args.ducks < 1:
         raise SystemExit("--ducks needs at least one duck")
 
-    world = World(args.scene, args.ducks)
+    world = World(args.scene, args.ducks, board=args.board)
     pose, trunk_z = pose_table(args.scene, args.keyframe)
     wanted = set()
     if args.cameras.strip() == "all":
@@ -705,6 +890,8 @@ def main() -> None:
             servers.append(frames)
 
     print(f"== {args.scene.name}: {args.ducks} duck(s), starting at {args.keyframe}", flush=True)
+    if args.board:
+        print("==   a skateboard is parked beside duck 0", flush=True)
     for index in range(args.ducks):
         eye = f" · camera on {args.host}:{args.frame_port + index}" if index in wanted else ""
         print(f"==   duck {index}: robotd --sim {args.host}:{args.port + index}{eye}", flush=True)
