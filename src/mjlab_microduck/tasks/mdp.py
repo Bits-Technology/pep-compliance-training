@@ -8290,3 +8290,138 @@ def board_wheel_vel(
     """The board's wheel speeds (rad/s). CRITIC-ONLY: the robot cannot sense the board."""
     return torch.nan_to_num(env.scene[asset_name].data.joint_vel, nan=0.0)
 
+
+def _board_speed(env: ManagerBasedRlEnv, board_name: str = "board") -> torch.Tensor:
+    """The board's speed along its own roll axis (m/s, signed towards board +x)."""
+    board: Entity = env.scene[board_name]
+    vel = quat_apply_inverse(board.data.root_link_quat_w, board.data.root_link_lin_vel_w)
+    return torch.nan_to_num(vel[:, 0], nan=0.0)
+
+
+def _duck_from_board(
+    env: ManagerBasedRlEnv, centre_offset: tuple, board_name: str = "board"
+) -> torch.Tensor:
+    """Horizontal distance (B,) between the board's centre and the point of the duck that was
+    put over it at reset: ``centre_offset`` from the trunk root, in the duck's heading frame."""
+    from mjlab.utils.lab_api.math import yaw_quat
+
+    robot: Entity = env.scene["robot"]
+    board: Entity = env.scene[board_name]
+    off = torch.zeros(env.num_envs, 3, device=env.device)
+    off[:, 0], off[:, 1] = centre_offset[0], centre_offset[1]
+    point = robot.data.root_link_pos_w + quat_apply(yaw_quat(robot.data.root_link_quat_w), off)
+    return torch.nan_to_num((point - board.data.root_link_pos_w)[:, :2].norm(dim=1), nan=1.0)
+
+
+def board_speed_track(
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    command_axis: int,
+    std: float = 0.12,
+    foot_sensor: str = "feet_ground_contact",
+    board_name: str = "board",
+) -> torch.Tensor:
+    """THE push-off term: Gaussian on the board's speed along its roll axis against the
+    commanded speed (``command_axis`` of the twist: 0 when the duck faces down the board, 1 when
+    it stands sideways) — paid only while a foot is on the deck. A board kicked away at exactly
+    the right speed is worth nothing; a duck going with it is."""
+    target = env.command_manager.get_command(command_name)[:, command_axis]
+    err = _board_speed(env, board_name) - target
+    riding = _sensor_any_contact(env, foot_sensor)
+    gate = torch.ones_like(err) if riding is None else riding.float()
+    return torch.exp(-((err / std) ** 2)) * gate
+
+
+def board_speed_l1(
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    command_axis: int,
+    board_name: str = "board",
+) -> torch.Tensor:
+    """Self-negating (≤ 0 → POSITIVE weight) companion to ``board_speed_track``: the Gaussian is
+    flat for a board standing still under a duck asked for 0.4 m/s; this is not."""
+    target = env.command_manager.get_command(command_name)[:, command_axis]
+    return -torch.clamp(torch.abs(_board_speed(env, board_name) - target), max=1.0)
+
+
+def duck_stays_with_board(
+    env: ManagerBasedRlEnv,
+    centre_offset: tuple,
+    std: float = 0.04,
+    board_name: str = "board",
+) -> torch.Tensor:
+    """Gaussian on how far the duck has drifted from where it was put on the board."""
+    return torch.exp(-((_duck_from_board(env, centre_offset, board_name) / std) ** 2))
+
+
+def left_the_board(
+    env: ManagerBasedRlEnv,
+    centre_offset: tuple,
+    max_distance: float = 0.10,
+    board_name: str = "board",
+) -> torch.Tensor:
+    """Termination: duck and board have parted company — one rolled away from the other."""
+    return _duck_from_board(env, centre_offset, board_name) > max_distance
+
+
+def trunk_upright(
+    env: ManagerBasedRlEnv,
+    std: float = math.radians(12.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Gaussian on the trunk's tilt from upright, pitch and roll together."""
+    asset = env.scene[asset_cfg.name]
+    tilt2 = _trunk_forward_pitch(asset) ** 2 + _trunk_roll(asset) ** 2
+    return torch.exp(-torch.nan_to_num(tilt2, nan=10.0) / (std ** 2))
+
+
+def board_speed_error(
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    command_axis: int,
+    board_name: str = "board",
+) -> torch.Tensor:
+    """Board speed minus the speed asked for, (B, 1). CRITIC-ONLY observation."""
+    target = env.command_manager.get_command(command_name)[:, command_axis]
+    return (_board_speed(env, board_name) - target).unsqueeze(-1)
+
+
+def feet_to_board_l1(
+    env: ManagerBasedRlEnv,
+    target_xy: tuple = (0.0, 0.0),
+    max_distance: float = 0.2,
+    asset_cfg: SceneEntityCfg = _ROLLER_FEET_SITE_CFG,
+    board_name: str = "board",
+) -> torch.Tensor:
+    """Self-negating (≤ 0 → POSITIVE weight): how far the midpoint of the feet is from its
+    place on the deck, in metres. The slope ``feet_centred_on_board`` does not have from a
+    step away: what walks a duck standing beside the board onto it."""
+    xy = _feet_on_board_xy(env, asset_cfg, board_name)
+    target = torch.tensor(target_xy, device=env.device, dtype=xy.dtype)
+    return -torch.clamp((xy - target).norm(dim=1), max=max_distance)
+
+
+def offset_joints_at_reset(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    offsets: dict,
+    noise: float = 0.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+):
+    """Start named joints ``offsets`` (joint name → radians) away from where the earlier reset
+    events left them, ± ``noise``, clamped to their limits, at rest. Run it AFTER
+    ``reset_robot_joints``. The scooter stance uses it to fold the leg that stands on the deck,
+    so the other foot starts on the floor instead of 31 mm above it."""
+    asset: Entity = env.scene[asset_cfg.name]
+    ids, _ = asset.find_joints(list(offsets), preserve_order=True)
+    ids = torch.as_tensor(ids, device=env.device, dtype=torch.long)
+    delta = torch.tensor([offsets[n] for n in offsets], device=env.device, dtype=torch.float32)
+    n = len(env_ids)
+    pos = asset.data.joint_pos[env_ids].clone()
+    vel = asset.data.joint_vel[env_ids].clone()
+    target = pos[:, ids] + delta + (torch.rand(n, len(ids), device=env.device) * 2.0 - 1.0) * noise
+    limits = asset.data.joint_pos_limits[env_ids][:, ids]
+    pos[:, ids] = torch.minimum(torch.maximum(target, limits[..., 0]), limits[..., 1])
+    vel[:, ids] = 0.0
+    asset.write_joint_position_to_sim(pos, env_ids=env_ids)
+    asset.write_joint_velocity_to_sim(vel, env_ids=env_ids)

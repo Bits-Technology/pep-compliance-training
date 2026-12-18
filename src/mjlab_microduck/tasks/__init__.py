@@ -79,6 +79,15 @@ from .microduck_roulade_env_cfg import (
     make_microduck_roulade_env_cfg,
     MicroduckRouladeRlCfg,
 )
+from .microduck_skate_mount_env_cfg import (
+    make_microduck_skate_mount_env_cfg,
+    MicroduckSkateMountRlCfg,
+)
+from .microduck_skate_push_env_cfg import (
+    make_microduck_skate_push_env_cfg,
+    MicroduckSkatePushScooterRlCfg,
+    MicroduckSkatePushSidewaysRlCfg,
+)
 from .microduck_skate_stand_env_cfg import (
     make_microduck_skate_stand_env_cfg,
     MicroduckSkateStandRlCfg,
@@ -317,5 +326,24 @@ register_mjlab_task(
     env_cfg=make_microduck_skate_stand_env_cfg(),
     play_env_cfg=make_microduck_skate_stand_env_cfg(play=True),
     rl_cfg=MicroduckSkateStandRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# SkatePush — make the board go by pushing off the floor. An experiment, in two stances.
+for _stance, _rl in (("scooter", MicroduckSkatePushScooterRlCfg), ("sideways", MicroduckSkatePushSidewaysRlCfg)):
+    register_mjlab_task(
+        task_id=f"Mjlab-SkatePush-{_stance.capitalize()}-MicroDuck",
+        env_cfg=make_microduck_skate_push_env_cfg(stance=_stance),
+        play_env_cfg=make_microduck_skate_push_env_cfg(play=True, stance=_stance),
+        rl_cfg=_rl,
+        runner_cls=MicroduckOnPolicyRunner,
+    )
+
+# SkateMount — step up onto the board from the floor. An experiment.
+register_mjlab_task(
+    task_id="Mjlab-SkateMount-Flat-MicroDuck",
+    env_cfg=make_microduck_skate_mount_env_cfg(),
+    play_env_cfg=make_microduck_skate_mount_env_cfg(play=True),
+    rl_cfg=MicroduckSkateMountRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )

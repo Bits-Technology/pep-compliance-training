@@ -59,6 +59,14 @@ STANCE_YAW = math.radians(STANCE_YAW_DEG)
 SOLES_CENTRE = (0.0083, 0.0)
 FOOT_SITES_CENTRE = (0.0013, 0.0)
 
+# The scooter stance, for pushing: the duck faces down the board with its LEFT foot on the deck
+# and its right foot on the floor beside it. The board's centre goes under the left sole (its
+# middle is 42.4 mm to the duck's left at HOME), and the left leg is folded by the deck's
+# height: these joint angles, solved numerically on the 15-joint model 2026-12-17 for the
+# standard 31 mm deck (HOME is −0.4579, −0.0049, +0.4530 on the three).
+SCOOTER_CENTRE = (SOLES_CENTRE[0], 0.0424)
+SCOOTER_LEFT_LEG_FOLDED = {"left_hip_pitch": 0.1166, "left_knee": 1.0644, "left_ankle": 0.9478}
+
 # Height of the deck top above the floor when the board stands on its wheels.
 DECK_TOP_Z = 2.0 * WHEEL_RADIUS + WHEEL_CLEARANCE + DECK_THICKNESS
 
