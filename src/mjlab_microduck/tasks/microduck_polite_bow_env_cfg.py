@@ -662,6 +662,11 @@ def make_microduck_polite_bow_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
             },
         )
 
+    if play:
+        # A fresh play env sits at step 0 of this curriculum, which is "no shoves yet": until
+        # 2026-12-17 the viewer showed a duck nobody was pushing. Play gets them at full strength.
+        cfg.curriculum.pop("push_magnitude", None)
+
     return cfg
 
 

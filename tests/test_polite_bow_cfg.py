@@ -184,3 +184,11 @@ def test_the_weight_is_rewarded_over_the_feet():
     assert r[1].item() < 0.01 and r[2].item() < 0.01
     off = mdp._com_offset_from_feet(asset, feet_cfg)
     assert math.isclose(off[2, 0].item(), -0.04, abs_tol=1e-5), "behind, in its own heading"
+
+
+def test_play_shoves_at_full_strength_instead_of_waiting_for_the_curriculum():
+    train = make_microduck_polite_bow_env_cfg()
+    play = make_microduck_polite_bow_env_cfg(play=True)
+    assert train.curriculum["push_magnitude"].params["push_stages"][0]["velocity_range"]["x"] == (0.0, 0.0)
+    assert "push_magnitude" not in play.curriculum
+    assert play.events["push_robot"].params["velocity_range"]["x"][1] > 0.0
